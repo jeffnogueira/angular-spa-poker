@@ -30,7 +30,6 @@ import { CardTypeModel } from '../../models/card-type';
       </div>
     }
   `,
-  styles: ``,
 })
 export class CardComponent {
   card = model<CardTypeModel>();

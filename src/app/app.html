@@ -15,13 +15,14 @@
       <article class="relative w-[60%] h-[80%] bg-green-700 rounded-full border-8 border-green-900 shadow-2xl" style="--players: {{ numberOfPlayers() }}">
 
         <!-- Cartas comunitárias (centro) -->
-        <div class="absolute inset-0 flex flex-col items-center justify-center gap-4">
+        <div class="absolute inset-0 flex flex-col items-center justify-center gap-4 text-white">
           <div class="flex items-center justify-center gap-1">
             @for(item of tableCards; track item.id) {
               <app-card-component [card]="item"></app-card-component>
             }
           </div>
-          Pot: {{ currentPot() }}
+          <span>Pot: {{ currentPot() }}</span>
+          <span>Current Bet: {{ currentBetValue() }}</span>
         </div>
 
         <!-- Jogadores secundários (arco superior) -->
@@ -94,6 +95,10 @@
           Bet
         </button>
         <button class="px-6 py-3 bg-blue-600 text-white rounded-lg shadow-lg hover:bg-blue-700 transition-colors"
+          (click)="bet()">
+          Check
+        </button>
+        <button class="px-6 py-3 bg-blue-600 text-white rounded-lg shadow-lg hover:bg-blue-700 transition-colors"
           [ngClass]="{'disabled:opacity-50 disabled:cursor-not-allowed disabled:bg-gray-400': mainPlayer.blind === blindEnum.SmallBlind || mainPlayer.blind === blindEnum.BigBlind}"
           (click)="fold(mainPlayer.id)" [disabled]="mainPlayer.blind === blindEnum.SmallBlind || mainPlayer.blind === blindEnum.BigBlind">
           Fold
@@ -110,4 +115,6 @@
   <footer class="flex justify-center items-center bottom-0 w-full border-black border-t shadow-[1px_2px_3px_3px_rgba(0,0,0,1)] z-[3] p-5 bg-white">
     <p>Desenvolvido por <a href="https://github.com/jeffnogueira" target="_blank">Jefferson Nogueira</a></p>
   </footer>
+
+  <app-loading-component></app-loading-component>
 </main>

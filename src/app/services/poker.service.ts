@@ -27,12 +27,12 @@ export class PokerService extends ApiService {
         return super.postResetGame();
     }
 
-    override postBet(valueBet: number): Observable<{ tableCards: Array<CardTypeModel> } | { players: Array<PlayerModel>, winners: Array<PlayerModel> }> {
+    override postBet(valueBet: number): Observable<{ tableCards: Array<CardTypeModel>, players: Array<PlayerModel>, winners: Array<PlayerModel> }> {
         return super.postBet(valueBet);
     }
 
-    override postFoldPlayer(playerId: string): Observable<{ tableCards: Array<CardTypeModel>, players: Array<PlayerModel>, winners: Array<PlayerModel> } | { player: PlayerModel }> {
-        return super.postFoldPlayer(playerId);
+    override postFoldPlayer(/*playerId: string*/): Observable<{ tableCards: Array<CardTypeModel>, players: Array<PlayerModel>, winners: Array<PlayerModel> } | { player: PlayerModel }> {
+        return super.postFoldPlayer(/*playerId*/);
     }
 
     override getCurrentStage(): BehaviorSubject<StagesEnum> {
@@ -41,5 +41,9 @@ export class PokerService extends ApiService {
 
     override getCurrentPot(): BehaviorSubject<number> {
         return super.getCurrentPot();
+    }
+
+    override getCurrentBetValue(): BehaviorSubject<number> {
+        return super.getCurrentBetValue();
     }
 }

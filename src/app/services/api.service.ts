@@ -1,9 +1,16 @@
 import { Injectable, signal } from "@angular/core";
-import { BehaviorSubject, delay, Observable, of } from "rxjs";
+import { BehaviorSubject, delay, from, Observable, of, switchMap } from "rxjs";
 import { CardTypeModel, CardSuit, CardValue, CardColor } from "../models/card-type";
 import { BlindEnum, PlayerModel } from "../models/player";
 import { HandRankEnum, HandResult, POKER_HANDS } from "../models/hands";
 import { StagesEnum } from "../models/stages";
+
+enum BotActionEnum {
+  Fold = 'fold',
+  Call = 'call',
+  Raise = 'raise',
+  Check = 'check'
+}
 
 @Injectable({
   providedIn: 'root'
@@ -17,6 +24,10 @@ export class ApiService {
   private playerSmallBlind = signal(Math.floor(Math.random() * this.players.length));
   private currentStage = new BehaviorSubject<StagesEnum>(StagesEnum.PreFlop);
   private currentPot = new BehaviorSubject<number>(0);
+  private minimumBet = new BehaviorSubject<number>(50);
+
+  private currentBetValue = new BehaviorSubject<number>(0);
+  private playersActed = new Set<string>();
 
   constructor() { }
 
@@ -25,21 +36,13 @@ export class ApiService {
   protected getPlayersAndCards(numberOfPlayers: number, numberOfcards: number): Observable<{ players: Array<PlayerModel>, tableCards: Array<CardTypeModel> }> {
     let playersArray: Array<PlayerModel> = [];
     this.cards = this.getCards();
-  
-    if (this.players.length === 0) {
-      playersArray = this.createPlayers(numberOfPlayers);
-    } else {
-      playersArray = this.players.map((item, index) => ({ 
-        id: item.id, name: item.name, 
-        folded: false, 
-        blind: index === this.playerSmallBlind() ? BlindEnum.SmallBlind : (index === (this.playerSmallBlind() + 1) % numberOfPlayers ? BlindEnum.BigBlind : BlindEnum.None),
-        cards: [ new CardTypeModel(), new CardTypeModel() ],
-        hand: { rank: HandRankEnum.None, tiebreakers: [] },
-        money: item.money
-      }));
-    }
 
-    return of(this.distributeCards(numberOfcards, playersArray)).pipe(delay(100));
+    return from(playersArray = this.players.length === 0 ? this.createPlayers(numberOfPlayers) : this.resetPlayers(numberOfPlayers))
+      .pipe(
+        switchMap(() => this.mandatoryBetBlinds()),
+        delay(100),
+        switchMap(async () => this.distributeCards(numberOfcards, playersArray))
+      );
   }
 
   protected getMainPlayer(): Observable<PlayerModel> {
@@ -57,31 +60,245 @@ export class ApiService {
     return of({}).pipe(delay(100));
   }
 
-  protected postBet(valueBet: number): Observable<{ tableCards: Array<CardTypeModel> } | { players: Array<PlayerModel>, winners: Array<PlayerModel> }> {
+  protected postBet(valueBet: number): Observable<{ tableCards: Array<CardTypeModel>, players: Array<PlayerModel>, winners: Array<PlayerModel> }> {
     let tableCardsShowed: Array<CardTypeModel> = [];
-    this.currentPot.next(this.currentPot.value + (valueBet || 0));
-    switch (this.currentStage.value) {
-      case StagesEnum.PreFlop:
-        tableCardsShowed = this.tableCards.slice(0, 3).map(card => ({ ...card, show: true }));
-        this.setCurrentStage(StagesEnum.Flop);
-        return of({tableCards: [ ...tableCardsShowed, new CardTypeModel(), new CardTypeModel() ]}).pipe(delay(100));
-      case StagesEnum.Flop:
-        tableCardsShowed = this.tableCards.slice(0, 4).map(card => ({ ...card, show: true }));
-        this.setCurrentStage(StagesEnum.Turn);
-        return of({tableCards: [ ...tableCardsShowed, new CardTypeModel() ]}).pipe(delay(100));
-      case StagesEnum.Turn:
-        tableCardsShowed = this.tableCards.slice(0, 5).map(card => ({ ...card, show: true }));
-        this.setCurrentStage(StagesEnum.River);
-        return of({tableCards: [ ...tableCardsShowed ]}).pipe(delay(100));
-      case StagesEnum.River:
-        this.setCurrentStage(StagesEnum.End);
-        return of(this.checkWinner()).pipe(delay(100));
-      default:
-        return of({tableCards: []}).pipe(delay(100));
+
+    return this.calculateBet(valueBet).pipe(
+      switchMap(() => this.botsPlayRound(valueBet)),
+      // switchMap(() => this.bettingLoop(valueBet)),
+      switchMap(() => {
+        if (this.currentStage.value === StagesEnum.PreFlop) {
+          this.setCurrentStage(StagesEnum.Flop);
+          tableCardsShowed = [...this.tableCards.slice(0, 3).map(card => ({ ...card, show: true })), new CardTypeModel(), new CardTypeModel()];
+        } else if (this.currentStage.value === StagesEnum.Flop) {
+          this.setCurrentStage(StagesEnum.Turn);
+          tableCardsShowed = [...this.tableCards.slice(0, 4).map(card => ({ ...card, show: true })), new CardTypeModel()];
+        } else if (this.currentStage.value === StagesEnum.Turn) {
+          this.setCurrentStage(StagesEnum.River);
+          tableCardsShowed = [...this.tableCards.slice(0, 5).map(card => ({ ...card, show: true }))];
+        } else if (this.currentStage.value === StagesEnum.River) {
+          this.setCurrentStage(StagesEnum.End);
+          return of({tableCards: tableCardsShowed, ...this.checkWinner()}).pipe(delay(100));
+        }
+
+        return of({
+          tableCards: tableCardsShowed, 
+          players: this.players.map(player => ({ ...player, cards: player.cards.map(card => (  { ...card, show: player.id === this.idMainPlayer } )) })), 
+          winners: []}).pipe(delay(100));
+      })
+    );
+  }
+
+  private calculateBet(valueBet: number, playerId: string = this.idMainPlayer): Observable<boolean> {
+    this.currentPot.next(this.currentPot.value + valueBet);
+    this.players.forEach(player => player.id === playerId && !player.folded ? player.money -= valueBet : null);
+
+    return of(true);
+  }
+
+  private botsPlayRound(currentBet: number): Observable<boolean> {
+    const bettingOrder = this.getBettingOrder();
+
+    bettingOrder.forEach(player => {
+      if (player.id === this.idMainPlayer || player.folded) return;
+
+      const action = this.botDecision(player, currentBet);
+
+      switch (action) {
+        case BotActionEnum.Fold:
+          player.folded = true;
+          break;
+
+        case BotActionEnum.Call:
+          this.calculateBet(currentBet, player.id).subscribe();
+          break;
+
+        case BotActionEnum.Raise:
+          // VERIFY IF HAS MONEY TO Raise
+          const raiseValue = Math.floor(currentBet * 1.5);
+          this.calculateBet(player.money >= raiseValue ? raiseValue : player.money, player.id).subscribe();
+          break;
+
+        case BotActionEnum.Check:
+        default:
+          break;
+      }
+    });
+
+    return of(true).pipe(delay(300));
+  }
+  
+  private getBettingOrder(): PlayerModel[] {
+    const activePlayers = this.players.filter(p => !p.folded);
+
+    const bigBlindIndex = activePlayers.findIndex(p => p.blind === BlindEnum.BigBlind);
+
+    if (bigBlindIndex === -1) 
+      return activePlayers;
+
+    return [
+      ...activePlayers.slice(bigBlindIndex + 1),
+      ...activePlayers.slice(0, bigBlindIndex + 1)
+    ];
+  }
+
+  private botDecision(bot: PlayerModel, currentBet: number): BotActionEnum {
+    const hand = this.verifyHand(bot);
+    const rank = hand.rank;
+
+    // 💀 Pouca grana
+    if (bot.money < currentBet) {
+      return BotActionEnum.Fold;
+    }
+
+    // 🎯 Pré-flop simples
+    if (this.currentStage.value === StagesEnum.PreFlop) {
+      return rank >= HandRankEnum.OnePair
+        ? BotActionEnum.Call
+        : BotActionEnum.Fold;
+    }
+
+    if (this.currentStage.value === StagesEnum.Flop) {
+      if (rank >= HandRankEnum.TwoPair) return BotActionEnum.Raise;
+      if (rank >= HandRankEnum.OnePair) return BotActionEnum.Call;
+      return BotActionEnum.Fold;
+    }
+
+    if (this.currentStage.value === StagesEnum.Turn) {
+      if (rank >= HandRankEnum.ThreeOfAKind) return BotActionEnum.Raise;
+      if (rank >= HandRankEnum.OnePair) return BotActionEnum.Call;
+      return BotActionEnum.Fold;
+    }
+
+    if (this.currentStage.value === StagesEnum.River) {
+      if (rank >= HandRankEnum.Straight) return BotActionEnum.Raise;
+      if (rank >= HandRankEnum.TwoPair) return BotActionEnum.Call;
+      return BotActionEnum.Fold;
+    }
+
+    if (this.currentStage.value === StagesEnum.End) {
+      if (rank >= HandRankEnum.Flush) return BotActionEnum.Raise;
+      if (rank >= HandRankEnum.TwoPair) return BotActionEnum.Call;
+      return BotActionEnum.Fold;
+    }
+
+    return BotActionEnum.Check;
+  }
+
+  protected bettingLoop(startingBet: number): Observable<boolean> {
+    this.setCurrentBetValue(startingBet);
+    this.playersActed.clear();
+
+    return new Observable<boolean>(observer => {
+      const bettingOrder = this.getBettingOrder();
+      let index = 0;
+
+      const nextTurn = () => {
+        // 🔁 Todos jogaram e igualaram
+        if (this.isBettingRoundComplete()) {
+          observer.next(true);
+          observer.complete();
+          return;
+        }
+
+        const player = bettingOrder[index % bettingOrder.length];
+        index++;
+
+        if (player.folded) {
+          nextTurn();
+          return;
+        }
+
+        // 🧍 Jogador principal (front decide)
+        if (player.id === this.idMainPlayer) {
+          // aguarda ação do front
+          return;
+        }
+
+        // 🤖 Bot decide
+        const action = this.botDecision(player, this.currentBetValue.value);
+
+        this.executeBotAction(player, action);
+
+        // Delay só para simulação
+        setTimeout(nextTurn, 100);
+      };
+
+      nextTurn();
+    });
+  }
+
+  private executeBotAction(
+    player: PlayerModel,
+    action: BotActionEnum
+  ): void {
+    switch (action) {
+      case BotActionEnum.Fold:
+        player.folded = true;
+        this.playersActed.add(player.id);
+        break;
+
+      case BotActionEnum.Call:
+        this.calculateBet(this.currentBetValue.value, player.id).subscribe();
+        this.playersActed.add(player.id);
+        break;
+
+      case BotActionEnum.Raise:
+        const raiseValue = this.currentBetValue.value + this.minimumBet.value;
+        this.setCurrentBetValue(raiseValue);
+        this.playersActed.clear(); // 🔥 resetou — novo loop
+        this.calculateBet(raiseValue, player.id).subscribe();
+        this.playersActed.add(player.id);
+        break;
+
+      case BotActionEnum.Check:
+        if (this.currentBetValue.value === 0) {
+          this.playersActed.add(player.id);
+        }
+        break;
     }
   }
 
-  protected postFoldPlayer(playerId: string): Observable<{ tableCards: Array<CardTypeModel>, players: Array<PlayerModel>, winners: Array<PlayerModel> } | { player: PlayerModel }> {
+  private isBettingRoundComplete(): boolean {
+    const activePlayers = this.players.filter(p => !p.folded);
+
+    return activePlayers.every(player =>
+      this.playersActed.has(player.id)
+    );
+  }
+
+  
+
+  protected mainPlayerAction(
+    action: BotActionEnum,
+    value?: number
+  ): void {
+    const player = this.players.find(p => p.id === this.idMainPlayer);
+    if (!player) return;
+
+    switch (action) {
+      case BotActionEnum.Fold:
+        player.folded = true;
+        break;
+
+      case BotActionEnum.Call:
+        this.calculateBet(this.currentBetValue.value, player.id).subscribe();
+        break;
+
+      case BotActionEnum.Raise:
+        this.setCurrentBetValue(value ?? this.currentBetValue.value + this.minimumBet.value);
+        this.playersActed.clear(); // 🔥 reset loop
+        this.calculateBet(this.currentBetValue.value, player.id).subscribe();
+        break;
+
+      case BotActionEnum.Check:
+        break;
+    }
+
+    this.playersActed.add(player.id);
+  }
+
+  protected postFoldPlayer(playerId: string = this.idMainPlayer): Observable<{ tableCards: Array<CardTypeModel>, players: Array<PlayerModel>, winners: Array<PlayerModel> } | { player: PlayerModel }> {
     const player = this.players.find(p => p.id === playerId)!;
     const index = this.players.indexOf(player);
     this.players[index] = { ...player, folded: true, cards: player.cards.map(card => ({ ...card, show: true })) };
@@ -113,6 +330,14 @@ export class ApiService {
 
   private setCurrentPot(value: number): void {
     this.currentPot.next(value);
+  }
+
+  protected getCurrentBetValue(): BehaviorSubject<number> {
+    return this.currentBetValue;
+  }
+
+  private setCurrentBetValue(value: number): void {
+    this.currentBetValue.next(value);
   }
 
   private getCards(): Array<CardTypeModel> {
@@ -187,6 +412,27 @@ export class ApiService {
     }
 
     return playersArray;
+  }
+
+  private resetPlayers(numberOfPlayers: number): Array<PlayerModel> {
+    return this.players.map((item, index) => ({ 
+      id: item.id, name: item.name, 
+      folded: false, 
+      blind: index === this.playerSmallBlind() ? BlindEnum.SmallBlind : (index === (this.playerSmallBlind() + 1) % numberOfPlayers ? BlindEnum.BigBlind : BlindEnum.None),
+      cards: [ new CardTypeModel(), new CardTypeModel() ],
+      hand: { rank: HandRankEnum.None, tiebreakers: [] },
+      money: item.money
+    }));
+  }
+  
+  private mandatoryBetBlinds(): Observable<boolean> {
+    const smallBlind = this.players.find(p => p.blind === BlindEnum.SmallBlind);
+    const bigBlind = this.players.find(p => p.blind === BlindEnum.BigBlind);
+
+    if (smallBlind) this.calculateBet(this.minimumBet.value, smallBlind.id).subscribe();
+    if (bigBlind) this.calculateBet(this.minimumBet.value, bigBlind.id).subscribe();
+
+    return of(true);
   }
 
   private distributeCards(numberOfcards: number, playersArray: Array<PlayerModel>): { players: Array<PlayerModel>, tableCards: Array<CardTypeModel> } {
