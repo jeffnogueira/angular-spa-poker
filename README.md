@@ -1,4 +1,4 @@
-# App Pokedex
+# App Angular SPA Poker
 
 > Aplicação SPA feita local com Bot básico para analise e apostas no Poker.
 
